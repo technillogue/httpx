@@ -39,6 +39,28 @@ class ByteStream(AsyncByteStream, SyncByteStream):
         yield self._stream
 
 
+class BufferStream(AsyncByteStream, SyncByteStream):
+    """
+    A request body backed by a bytes-like buffer, e.g. a `memoryview` over a
+    memory-mapped file.
+
+    Unlike `ByteStream`, a request is *not* eagerly read into a `bytes` object
+    when its body is a `BufferStream` (see `Request.__init__`). The buffer is
+    yielded as a single chunk straight to the transport, so that a large buffer
+    is only faulted into memory as it is written to the network, rather than
+    being copied up front.
+    """
+
+    def __init__(self, buffer: memoryview) -> None:
+        self._buffer = buffer
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield self._buffer  # type: ignore[misc]
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self._buffer  # type: ignore[misc]
+
+
 class IteratorByteStream(SyncByteStream):
     CHUNK_SIZE = 65_536
 
@@ -112,6 +134,27 @@ def encode_content(
         content_length = len(body)
         headers = {"Content-Length": str(content_length)} if body else {}
         return headers, ByteStream(body)
+
+    elif isinstance(content, memoryview):
+        # A `memoryview`, e.g. over a `bytearray`, an `array.array`, or an
+        # `mmap`. A non-contiguous view (strided/reversed/transposed) can't be
+        # sent without copying it, which would defeat the point, so we require
+        # the caller to opt into that copy explicitly.
+        if not content.c_contiguous:
+            raise TypeError(
+                "content memoryview must be C-contiguous; copy it first, "
+                "e.g. content=bytes(view)"
+            )
+        # Pass the buffer through as a single chunk without copying it into a
+        # `bytes` object, so that a large buffer (e.g. a memory-mapped file) is
+        # only faulted into memory as it is written to the network. We
+        # normalise to a one-dimensional unsigned-byte `memoryview` so that
+        # `len()` reports the number of bytes and so that the underlying
+        # transport can re-slice it cheaply.
+        buffer = content.cast("B")
+        content_length = buffer.nbytes
+        headers = {"Content-Length": str(content_length)} if content_length else {}
+        return headers, BufferStream(buffer)
 
     elif isinstance(content, Iterable) and not isinstance(content, dict):
         # `not isinstance(content, dict)` is a bit oddly specific, but it
